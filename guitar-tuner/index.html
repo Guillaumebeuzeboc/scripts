@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101214">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Guitar Tuner</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    font-family: system-ui, sans-serif;
+    background: #101214; color: #e8eaed;
+    min-height: 100dvh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 1.4rem;
+    padding: 1rem; user-select: none; touch-action: manipulation;
+  }
+  #note { font-size: 6rem; font-weight: 700; line-height: 1; }
+  #sub  { color: #9aa0a6; font-size: 1rem; min-height: 1.4em; }
+  #dial { position: relative; width: min(80vw, 340px); height: 14px;
+          background: #2a2d31; border-radius: 7px; overflow: hidden; }
+  #dial::after { content: ''; position: absolute; left: 50%; top: 0; bottom: 0;
+                 width: 2px; background: #5f6368; transform: translateX(-1px); }
+  #needle { position: absolute; top: 0; bottom: 0; left: 50%; width: 6px;
+            border-radius: 3px; background: #f87171; transform: translateX(-3px);
+            transition: left .06s linear, background .15s; }
+  #hint { font-size: 1.05rem; font-weight: 600; min-height: 1.4em; }
+  #strings { display: flex; gap: .5rem; }
+  #strings button {
+    width: 46px; height: 58px; border-radius: 10px; border: 1px solid #3c4043;
+    background: #1a1c1f; color: #e8eaed; font-size: 1.15rem; font-weight: 600;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  #strings button small { font-size: .65rem; color: #9aa0a6; font-weight: 400; }
+  #strings button.lock { border-color: #8ab4f8; background: #1f2a44; }
+  #strings button.active { border-color: #34d399; }
+  #go { padding: .9rem 2.2rem; font-size: 1.1rem; font-weight: 600; border: none;
+        border-radius: 999px; background: #8ab4f8; color: #101214; }
+  #go.stop { background: #3c4043; color: #e8eaed; }
+  #err { color: #f87171; font-size: .9rem; max-width: 34ch; text-align: center; }
+</style>
+</head>
+<body>
+  <div id="note">–</div>
+  <div id="sub">standard tuning (E A D G B E)</div>
+  <div id="dial"><div id="needle"></div></div>
+  <div id="hint"></div>
+  <div id="strings"></div>
+  <button id="go">Start</button>
+  <div id="err"></div>
+
+<script>
+'use strict';
+const STRINGS = [ // standard tuning, low to high
+  { n: 6, name: 'E', freq: 82.41  },
+  { n: 5, name: 'A', freq: 110.00 },
+  { n: 4, name: 'D', freq: 146.83 },
+  { n: 3, name: 'G', freq: 196.00 },
+  { n: 2, name: 'B', freq: 246.94 },
+  { n: 1, name: 'E', freq: 329.63 },
+];
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+const $ = id => document.getElementById(id);
+let ac, analyser, buf, raf, stream, locked = null, lastTxt = '';
+let smoothFreq = 0, missCount = 0;
+let currentTarget = null, pendingTarget = null, pendingCount = 0;
+
+// --- pitch detection: bounded autocorrelation + parabolic interpolation ---
+function detectPitch(b, sr) {
+  const N = b.length;
+  let rms = 0;
+  for (let i = 0; i < N; i++) rms += b[i] * b[i];
+  rms = Math.sqrt(rms / N);
+  if (rms < 0.03) return -1;                     // silence / noise gate (higher: ignore room noise)
+
+  const minLag = Math.floor(sr / 500);           // guitar max ~ 350 Hz, headroom to 500
+  const maxLag = Math.min(Math.floor(sr / 70), N - 2); // low E2 = 82 Hz, headroom to 70
+  const c = new Float64Array(maxLag + 2);
+  for (let lag = minLag; lag <= maxLag + 1; lag++) {
+    let s = 0;
+    for (let i = 0; i < N - lag; i++) s += b[i] * b[i + lag];
+    c[lag] = s;
+  }
+  let d = minLag;
+  while (d < maxLag && c[d] > c[d + 1]) d++;     // first lag where correlation rises
+  let best = -1, pos = -1;
+  for (let i = d; i <= maxLag; i++) if (c[i] > best) { best = c[i]; pos = i; }
+  if (pos < minLag || pos >= maxLag) return -1;
+  let energy = 0;
+  for (let i = 0; i < N; i++) energy += b[i] * b[i];
+  if (best / energy < 0.6) return -1;            // not periodic enough: noise, voice, thumps
+  const x1 = c[pos - 1], x2 = c[pos], x3 = c[pos + 1];
+  const a = (x1 + x3 - 2 * x2) / 2, bb = (x3 - x1) / 2;
+  const lag = a ? pos - bb / (2 * a) : pos;
+  return sr / lag;
+}
+
+function freqToNote(f) {
+  const m = Math.round(12 * Math.log2(f / 440)) + 69;
+  return NOTE_NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+}
+
+function render(f) {
+  const nearest = locked || STRINGS.reduce((p, s) =>
+    Math.abs(f - s.freq) < Math.abs(f - p.freq) ? s : p);
+  // hysteresis: only switch target if it's stuck to the new string for a few frames,
+  // or if we're > 30 cents off the current one (clearly a different string)
+  if (currentTarget && nearest !== currentTarget && !locked) {
+    const offCurrent = Math.abs(1200 * Math.log2(f / currentTarget.freq));
+    if (nearest === pendingTarget) pendingCount++; else { pendingTarget = nearest; pendingCount = 1; }
+    if (pendingCount >= 3 || offCurrent > 30) { currentTarget = nearest; pendingTarget = null; pendingCount = 0; }
+  } else if (!currentTarget || locked) {
+    currentTarget = nearest;
+  } else { pendingTarget = null; pendingCount = 0; }
+  const target = currentTarget || nearest;
+  const cents = 1200 * Math.log2(f / target.freq);
+  const cl = Math.max(-50, Math.min(50, cents));
+  const ac_ = Math.abs(cents);
+
+  const txt = target.n + '|' + target.name + '|' + (ac_ <= 5 ? 0 : ac_ <= 15 ? 1 : 2) +
+              '|' + Math.round(cl) + '|' + Math.round(f);
+  if (txt === lastTxt) return;                   // skip no-op DOM writes
+  lastTxt = txt;
+
+  $('note').textContent = target.name;
+  $('sub').textContent = 'string ' + target.n + ' · target ' + target.freq.toFixed(1) +
+    ' Hz · you: ' + freqToNote(f) + ' (' + f.toFixed(1) + ' Hz)';
+  const needle = $('needle');
+  needle.style.left = (50 + (cl / 50) * 50) + '%';
+  const col = ac_ <= 5 ? '#34d399' : ac_ <= 15 ? '#fbbf24' : '#f87171';
+  needle.style.background = col;
+  $('note').style.color = col;
+  $('hint').textContent = ac_ <= 5 ? 'in tune ✓' : cents < 0 ? 'too low — tune up ↑' : 'too high — tune down ↓';
+  $('hint').style.color = col;
+  document.querySelectorAll('#strings button').forEach((el, i) =>
+    el.classList.toggle('active', STRINGS[i] === target));
+}
+
+async function start() {
+  $('err').textContent = '';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    $('err').textContent = 'Microphone access denied. Allow mic permission and reload.';
+    return;
+  }
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  await ac.resume();
+  analyser = ac.createAnalyser();
+  analyser.fftSize = 2048;
+  ac.createMediaStreamSource(stream).connect(analyser);
+  buf = new Float32Array(analyser.fftSize);
+  $('go').textContent = 'Stop';
+  $('go').classList.add('stop');
+  (function tick() {
+    analyser.getFloatTimeDomainData(buf);
+    const f = detectPitch(buf, ac.sampleRate);
+    if (f > 0) {
+      missCount = 0;
+      // smooth: fast attack, slower release, reject single-frame jumps > a semitone
+      if (smoothFreq > 0 && Math.abs(f / smoothFreq - 1) > 0.06 && missCount < 2) {
+        // wild jump — treat as noise, hold previous
+      } else {
+        smoothFreq = smoothFreq > 0 ? smoothFreq * 0.75 + f * 0.25 : f;
+        render(smoothFreq);
+      }
+    } else if (++missCount > 8) {
+      smoothFreq = 0;
+      currentTarget = pendingTarget = null; pendingCount = 0; // signal gone, reset lock
+    }
+    raf = requestAnimationFrame(tick);
+  })();
+}
+
+function stop() {
+  cancelAnimationFrame(raf);
+  stream.getTracks().forEach(t => t.stop());
+  ac.close();
+  ac = analyser = stream = null;
+  $('go').textContent = 'Start';
+  $('go').classList.remove('stop');
+}
+
+// string selector: tap to lock a target string, tap again to unlock
+STRINGS.forEach((s, i) => {
+  const b = document.createElement('button');
+  b.innerHTML = s.name + '<small>' + s.n + '</small>';
+  b.onclick = () => {
+    locked = locked === s ? null : s;
+    document.querySelectorAll('#strings button').forEach((el, j) =>
+      el.classList.toggle('lock', STRINGS[j] === locked));
+  };
+  $('strings').appendChild(b);
+});
+
+$('go').onclick = () => ac ? stop() : start();
+
+// --- PWA: service worker so it installs and runs offline ---
+// Manifest + icons are served as real files (Chrome Android won't install from blob manifests)
+if ('serviceWorker' in navigator) {
+  const base = location.pathname.replace(/[^/]*$/, '');
+  const sw = "const C='tuner-v2';const A=['" + location.pathname + "','" + base + "manifest.webmanifest','" + base + "icon.svg','" + base + "icon-192.png','" + base + "icon-512.png'];" +
+    "self.addEventListener('install',e=>e.waitUntil(" +
+    "caches.open(C).then(c=>c.addAll(A)).then(()=>self.skipWaiting())));" +
+    "self.addEventListener('activate',e=>e.waitUntil(clients.claim()));" +
+    "self.addEventListener('fetch',e=>e.respondWith(" +
+    "caches.match(e.request).then(r=>r||fetch(e.request))));";
+  navigator.serviceWorker.register(
+    URL.createObjectURL(new Blob([sw], { type: 'text/javascript' }))).catch(() => {});
+}
+</script>
+</body>
+</html>
