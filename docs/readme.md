@@ -8,6 +8,7 @@ curl -sL sh.beuzeboc.com/<script_name> | bash
 <!-- scripts-list:start -->
 ## Available scripts
 - [`envconfig`](envconfig)
+- [`guitar-tuner`](guitar-tuner)
 - [`lxd-docker`](lxd-docker)
 - [`lxd-vm`](lxd-vm)
 - [`ros2`](ros2)
